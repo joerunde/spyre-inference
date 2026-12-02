@@ -20,6 +20,7 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
+from vllm.distributed.parallel_state import get_tp_group, model_parallel_is_initialized
 from vllm.logger import init_logger
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
@@ -42,9 +43,13 @@ class SpyreEncoderGraphManager(EncoderCudaGraphManager):
     static shape, replay copies the inputs into host staging buffers, uploads them once and
     runs those graphs, and the manager counts as captured while those buffers are staged.
     Each budget is one tower compile at warmup and any other shape compiles mid-request, so
-    it keeps vLLM 0.33's power-of-two budget grid, and splits a batch that 0.34 would run
-    eagerly (too many items, or past the largest budget) into parts that fit.
+    it keeps vLLM 0.33's power-of-two budget grid. Where 0.34 replays a batch once at the
+    budget that holds it all, a batch is split into the parts whose replays, timed at
+    capture, cost the least, which also splits a batch 0.34 would run eagerly.
     """
+
+    # Items per encoder call up to which the split searches every partition (3^n steps).
+    EXACT_ITEMS = 8
 
     def __init__(
         self,
@@ -120,6 +125,7 @@ class SpyreEncoderGraphManager(EncoderCudaGraphManager):
                     budgets if fit is None else [b for b in budgets if b <= fit]
                 )
         self._staging: dict[str, dict[int, dict[str, torch.Tensor]]] = {}
+        self._replay_cost: dict[str, dict[int, float]] = {}
 
     @staticmethod
     def _generate_budgets(min_budget: int, max_budget: int, cap: int | None = None) -> list[int]:
@@ -165,28 +171,109 @@ class SpyreEncoderGraphManager(EncoderCudaGraphManager):
         return [outputs[i] for i in range(len(tokens))]
 
     def _execute_split(self, mm_kwargs: dict[str, Any]) -> list[torch.Tensor]:
-        """Upstream's ``_execute_local`` per part, the batch split where it would pass
-        ``max_batch_size`` or a path's largest budget: upstream runs that eagerly."""
+        """Upstream's ``_execute_local`` per part of the cheapest partition by replay cost."""
         specs = self._get_item_specs(mm_kwargs)
-        limits = {path: max(budgets) for path, budgets in self.path_token_budgets.items()}
-        parts: list[list[int]] = [[]]
-        used = dict.fromkeys(limits, 0)
-        for i, spec in enumerate(specs):
-            need = {path: spec.get_path_output_tokens(path) for path in limits}
-            full = len(parts[-1]) == self.max_batch_size
-            if parts[-1] and (full or any(used[p] + need[p] > limits[p] for p in limits)):
-                parts.append([])
-                used = dict.fromkeys(limits, 0)
-            parts[-1].append(i)
-            for path in limits:
-                used[path] += need[path]
-        if len(parts) == 1:
+        paths = list(self.path_token_budgets)
+        need = [{p: spec.get_path_output_tokens(p) for p in paths} for spec in specs]
+        parts = self._cheapest_parts(need)
+        if parts is None or len(parts) == 1:
             return super()._execute_local(mm_kwargs)
         outputs: dict[int, torch.Tensor] = {}
         for part in parts:
             group = self._select_items(mm_kwargs, part)[0]
             outputs.update(zip(part, super()._execute_local(group), strict=True))
         return [outputs[i] for i in range(len(specs))]
+
+    def _cheapest_parts(self, need: list[dict[str, int]]) -> list[list[int]] | None:
+        """The partition with the least summed replay cost, every part within
+        ``max_batch_size`` and each path's largest budget (past those upstream runs
+        eagerly); ``None`` when no partition fits.
+
+        Up to ``EXACT_ITEMS`` items it searches every partition (a DP over subsets);
+        above, contiguous runs of the items sorted by size.
+        """
+        n = len(need)
+        zero = dict.fromkeys(self.path_token_budgets, 0)
+        # Every part holds the largest item: when its budget holds them all, one replay wins.
+        fit = self._path_fitting_budget
+        if (
+            n <= 1
+            or n <= self.max_batch_size
+            and all(
+                fit(p, sum(x[p] for x in need)) == fit(p, max(x[p] for x in need)) for p in zero
+            )
+        ):
+            return [list(range(n))]
+        if n <= self.EXACT_ITEMS:
+            # cost[m]: one part holding the items of mask m; best[m]: the cheapest split of m.
+            tokens = [zero] * (1 << n)
+            cost: list[float | None] = [0.0] * (1 << n)
+            for m in range(1, 1 << n):
+                low = (m & -m).bit_length() - 1
+                prev = tokens[m & (m - 1)]
+                tokens[m] = {p: prev[p] + need[low][p] for p in prev}
+                fits = m.bit_count() <= self.max_batch_size
+                cost[m] = self._part_cost(tokens[m]) if fits else None
+            best = [0.0] + [float("inf")] * ((1 << n) - 1)
+            choice = [0] * (1 << n)
+            for m in range(1, 1 << n):
+                low, rest = m & -m, m & (m - 1)
+                sub = rest
+                while True:
+                    part = sub | low
+                    c = cost[part]
+                    if c is not None and best[m ^ part] + c < best[m]:
+                        best[m], choice[m] = best[m ^ part] + c, part
+                    if not sub:
+                        break
+                    sub = (sub - 1) & rest
+            m = (1 << n) - 1
+            if best[m] == float("inf"):
+                return None
+            parts = []
+            while m:
+                parts.append([i for i in range(n) if choice[m] >> i & 1])
+                m ^= choice[m]
+            return parts
+        order = sorted(range(n), key=lambda i: sum(need[i].values()))
+        # best[j]: the cheapest split of order[:j]; cut[j]: where its last part starts.
+        best = [0.0] + [float("inf")] * n
+        cut = [0] * (n + 1)
+        for j in range(1, n + 1):
+            used = zero
+            for i in range(j - 1, max(j - self.max_batch_size, 0) - 1, -1):
+                used = {p: used[p] + need[order[i]][p] for p in used}
+                c = self._part_cost(used)
+                if c is None:
+                    break
+                if best[i] + c < best[j]:
+                    best[j], cut[j] = best[i] + c, i
+        if best[n] == float("inf"):
+            return None
+        parts = []
+        while n:
+            parts.append(sorted(order[cut[n] : n]))
+            n = cut[n]
+        return parts[::-1]
+
+    def _part_cost(self, tokens: dict[str, int]) -> float | None:
+        """Summed replay cost of one part's budgets; ``None`` past a path's largest."""
+        cost = 0.0
+        for path, t in tokens.items():
+            budget = self._path_fitting_budget(path, t)
+            if budget is None:
+                return None
+            if budget:
+                # Uncaptured (unit tests): the budget's size; an unstaged budget can't replay.
+                costs = self._replay_cost.get(path)
+                cost += costs.get(budget, float("inf")) if costs else float(budget)
+        return cost
+
+    def capture(self, graph_pool: Any) -> None:
+        super().capture(graph_pool)
+        # The ranks replay together, so all split by rank 0's timings.
+        if model_parallel_is_initialized():
+            self._replay_cost = get_tp_group().broadcast_object(self._replay_cost)
 
     def _capture_budget_graph(
         self, token_budget: int, path: str = "default", axis_keys: tuple = ()
@@ -203,8 +290,26 @@ class SpyreEncoderGraphManager(EncoderCudaGraphManager):
         t0 = time.time()
         with torch.inference_mode():
             self.model.encoder_cudagraph_forward(self._upload(values), path=path)
-        logger.info("Vision encoder budget %d compiled in %.1fs.", token_budget, time.time() - t0)
+        compiled = time.time() - t0
+        cost = self._time_replay(token_budget, values, path)
+        logger.info(
+            "Vision encoder budget %d compiled in %.1fs, replays in %.1fms.",
+            token_budget,
+            compiled,
+            cost * 1e3,
+        )
+        self._replay_cost.setdefault(path, {})[token_budget] = cost
         self._staging.setdefault(path, {})[token_budget] = values
+
+    def _time_replay(self, token_budget: int, values: dict[str, torch.Tensor], path: str) -> float:
+        """The partition's cost model: the faster of two warm replays, in seconds."""
+        times = []
+        with torch.inference_mode():
+            for _ in range(2):
+                t0 = time.perf_counter()
+                self.model.encoder_cudagraph_forward(self._upload(values), path=path)
+                times.append(time.perf_counter() - t0)
+        return min(times)
 
     def _run_budget_graph(
         self,
@@ -239,6 +344,7 @@ class SpyreEncoderGraphManager(EncoderCudaGraphManager):
         # The compiled graphs live on the model; only the staging buffers are dropped.
         super().clear()
         self._staging.clear()
+        self._replay_cost.clear()
 
     def _upload(self, values: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Copy host buffers to the encoder's device."""

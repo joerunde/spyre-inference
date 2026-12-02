@@ -28,6 +28,8 @@ from spyre_inference.models._vision_encoder import SpyreVisionEncoderMixin, Visi
 from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 
 MERGE_PATCHES = 4  # 2x2 merge
+# gemma-4's tower on the card, ms per replay at 64 ... 1024 tokens, put on this fake's grid.
+SPYRE_REPLAY_MS = [15.8, 25.6, 61.2, 87.5, 181.3, 1037.2]
 
 
 class _Upstream(nn.Module):
@@ -93,6 +95,17 @@ class _FakeVisionModel(SpyreVisionEncoderMixin, _Upstream):
         self.forward_patches.append(x.shape[0])
         self.seen_taps.append(taps)
         return x.reshape(self.patches_per_token, -1, x.shape[-1]).mean(dim=0)
+
+
+@pytest.fixture(autouse=True)
+def _replay_cost(monkeypatch):
+    """Fixed replay costs in place of timing the fake: a replay's fixed cost dominates, so a
+    batch that fits one budget replays once, as upstream runs it."""
+    monkeypatch.setattr(
+        SpyreEncoderGraphManager,
+        "_time_replay",
+        lambda self, budget, values, path: 1 + budget / 1e4,
+    )
 
 
 def _vllm_config(budgets=None, tp_mode="weights", videos=0, max_items=0, max_model_len=4096):
@@ -171,6 +184,70 @@ def test_execute_packs_pads_per_block_and_splits_per_item():
     for i, out in enumerate(outputs):
         assert out.device.type == "cpu"
         torch.testing.assert_close(out, torch.full_like(out, float(i + 1)))
+
+
+def test_split_follows_the_measured_replay_costs():
+    """With Spyre's steep replay costs two small replays beat one at the merged budget."""
+    model = _FakeVisionModel(max_tokens=300)
+    manager = _manager(model)
+    manager.capture(graph_pool=None)
+    costs = dict(zip(manager.token_budgets, SPYRE_REPLAY_MS, strict=True))
+    manager._replay_cost = {"default": costs}
+    model.forward_patches.clear()
+
+    outputs = manager.execute({"tokens": [30, 10, 250]})
+
+    # 250 alone at 256, not all 290 at 304; 10 + 30 as 16 + 32 (41.4 against 61.2 at 64).
+    assert sorted(model.forward_patches) == [
+        16 * MERGE_PATCHES,
+        32 * MERGE_PATCHES,
+        256 * MERGE_PATCHES,
+    ]
+    assert (manager.graph_hits, manager.graph_misses) == (3, 0)
+    assert [o.shape[0] for o in outputs] == [30, 10, 250]
+    for i, out in enumerate(outputs):
+        torch.testing.assert_close(out, torch.full_like(out, float(i + 1)))
+
+
+@pytest.mark.parametrize("exact_items", [8, 0], ids=["every-partition", "sorted-runs"])
+def test_the_split_is_the_cheapest_partition(exact_items):
+    """Against brute force over every partition; the sorted runs past ``EXACT_ITEMS`` may
+    miss the optimum but never beat it, and always fit."""
+    import random
+
+    manager = _manager(_FakeVisionModel(max_tokens=300))
+    manager.EXACT_ITEMS = exact_items
+    costs = dict(zip(manager.token_budgets, SPYRE_REPLAY_MS, strict=True))
+    manager._replay_cost = {"default": costs}
+
+    def cost(parts, tokens):
+        budgets = [
+            manager._path_fitting_budget("default", sum(tokens[i] for i in p)) for p in parts
+        ]
+        return None if None in budgets else sum(costs[b] for b in budgets)
+
+    def partitions(items):
+        if not items:
+            yield []
+            return
+        for rest in partitions(items[1:]):
+            yield [[items[0]], *rest]
+            for i in range(len(rest)):
+                yield [*rest[:i], [items[0], *rest[i]], *rest[i + 1 :]]
+
+    rng = random.Random(0)
+    for _ in range(200):
+        tokens = [rng.randint(1, 300) for _ in range(rng.randint(1, 6))]
+        parts = manager._cheapest_parts([{"default": t} for t in tokens])
+        assert parts is not None
+        assert sorted(i for p in parts for i in p) == list(range(len(tokens)))
+        got = cost(parts, tokens)
+        assert got is not None
+        best = min(c for p in partitions(list(range(len(tokens)))) if (c := cost(p, tokens)))
+        if exact_items:
+            assert got == pytest.approx(best)
+        else:
+            assert got >= best - 1e-9
 
 
 def test_a_batch_past_the_largest_budget_is_split_rather_than_run_eagerly():
