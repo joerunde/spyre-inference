@@ -153,6 +153,23 @@ def spyre_vllm_config(compiled: bool, block_size: int, limits: dict):
         compilation_config=CompilationConfig(custom_ops=["all"], mode=mode),
         model_config=ModelConfig(dtype=DTYPE, max_model_len=limits["max_model_len"]),
     )
+    k = limits.get("num_speculative_tokens")
+    if k:
+        # Just what attention reads: a verify step has 1 + k query rows per sequence.
+        from types import SimpleNamespace
+
+        object.__setattr__(
+            config,
+            "speculative_config",
+            SimpleNamespace(
+                num_speculative_tokens=k,
+                max_num_new_slots_for_drafting=0,
+                num_speculative_tokens_per_batch_size=None,
+                use_gemma4_mtp=lambda: True,
+                use_eagle=lambda: False,
+                method="verify-microbench",
+            ),
+        )
     with set_current_vllm_config(config), set_forward_context(None, config):
         yield config
 
@@ -248,7 +265,15 @@ def build_metadata(
         slot_mapping=slot_mapping,
         causal=True,
     )
-    return builder, builder.build(common_prefix_len=0, common_attn_metadata=common)
+    attn_metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
+    # Host cost of one build(), paid once per step for every layer of the KV cache group.
+    samples = []
+    for _ in range(5):
+        before = time.perf_counter_ns()
+        builder.build(common_prefix_len=0, common_attn_metadata=common)
+        samples.append((time.perf_counter_ns() - before) / 1e3)
+    builder.build_us = float(np.median(samples))
+    return builder, attn_metadata
 
 
 def _fused_qkv_kv_views(query, key, value, device):
@@ -711,6 +736,8 @@ def record_padding(row, attn_metadata, query_lens, seq_lens, block_size, builder
 def record_attn_path(row, impl, attn_metadata, batched_variant, k_pages):
     """Record which read path the impl took, and flag a declined batched gate."""
     row["num_decode_seqs"] = attn_metadata.num_decode_seqs
+    row["meta_decode_tokens"] = attn_metadata.num_decode_tokens
+    row["shared_slot"] = getattr(attn_metadata, "shared_slot_seqs", None) is not None
     row["padded_num_seqs"] = (
         -1 if attn_metadata.padded_num_seqs is None else attn_metadata.padded_num_seqs
     )
@@ -809,6 +836,10 @@ def run_config(entry, variant, cfg, records, csv_path, block_size=None):
         "late_compile": False,
         "kernels_attributed": -1,
         "kernels_expected": -1,
+        "num_speculative_tokens": cfg.get("num_speculative_tokens", 0),
+        "build_us": float("nan"),
+        "meta_decode_tokens": -1,
+        "shared_slot": False,
         "error": "",
     }
     row.update(entry.get("extra_cols", {}))
@@ -844,6 +875,7 @@ def run_config(entry, variant, cfg, records, csv_path, block_size=None):
             records.append(row)
             return
 
+        row["build_us"] = inputs["builder"].build_us
         record_padding(
             row,
             inputs["attn_metadata"],
@@ -1057,7 +1089,7 @@ def _infer_type(query_lens):
     return "mixed"
 
 
-def derive_lattice(entries, max_batched_tokens):
+def derive_lattice(entries, max_batched_tokens, spec_k=0):
     """The bucket lattice that makes the builder's padding the identity.
 
     One bucket per declared length, so ``find_*_bucket`` returns it unchanged. Page counts
@@ -1072,11 +1104,16 @@ def derive_lattice(entries, max_batched_tokens):
     # ladder because _resolve_buckets appends a limit its ladder tops out below.
     # 1 is the decode rung, reached by a config that declares no wider query at all.
     query = sorted({q for e in entries for q in e["query_lens"]} | {1, max_batched_tokens})
-    num_seqs = sorted({len(e["query_lens"]) for e in entries})
+    num_seqs = {len(e["query_lens"]) for e in entries}
+    if spec_k:
+        # A verify path with one kernel row per query token buckets rows, not sequences.
+        num_seqs |= {sum(e["query_lens"]) for e in entries}
+    num_seqs = sorted(num_seqs)
     return {
+        "num_speculative_tokens": spec_k,
         "max_model_len": kv[-1],
         "max_num_batched_tokens": max_batched_tokens,
-        "max_num_seqs": num_seqs[-1],
+        "max_num_seqs": max(len(e["query_lens"]) for e in entries),
         "SPYRE_ATTN_QUERY_BUCKETS": ",".join(map(str, query)),
         "SPYRE_ATTN_NUM_SEQS_BUCKETS": ",".join(map(str, num_seqs)),
     }
@@ -1227,10 +1264,10 @@ def main():
         )
 
     entries = entries_from_config(cfg)
-    limits = derive_lattice(entries, cfg["max_num_batched_tokens"])
+    limits = derive_lattice(entries, cfg["max_num_batched_tokens"], cfg.get("num_speculative_tokens", 0))
     # envs caches on first read, so this has to land before any bucketer is built.
     for key, value in limits.items():
-        if key.startswith("SPYRE_"):
+        if isinstance(key, str) and key.startswith("SPYRE_"):
             os.environ[key] = value
     sel_span = SPANS[cfg.get("span", "layer")]
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
