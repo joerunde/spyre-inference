@@ -1,0 +1,175 @@
+{
+ "run_label": "verify_k4",
+ "model": "Qwen3-8B (q32/kv8/d128)",
+ "num_query_heads": 32,
+ "num_kv_heads": 8,
+ "head_size": 128,
+ "block_size": 128,
+ "num_blocks": 4096,
+ "seed": 0,
+ "warmup": 3,
+ "iterations": 20,
+ "atol": 0.3,
+ "rtol": 0.2,
+ "num_speculative_tokens": 4,
+ "variants": [
+  "batched_decode_compiled"
+ ],
+ "capture_batches": [
+  {
+   "name": "verify_s1_kv2048",
+   "capture_type": "verify",
+   "query_lens_rle": [
+    [
+     5,
+     1
+    ]
+   ],
+   "seq_lens_rle": [
+    [
+     2048,
+     1
+    ]
+   ]
+  },
+  {
+   "name": "verify_s4_kv2048",
+   "capture_type": "verify",
+   "query_lens_rle": [
+    [
+     5,
+     4
+    ]
+   ],
+   "seq_lens_rle": [
+    [
+     2048,
+     4
+    ]
+   ]
+  },
+  {
+   "name": "verify_s16_kv2048",
+   "capture_type": "verify",
+   "query_lens_rle": [
+    [
+     5,
+     16
+    ]
+   ],
+   "seq_lens_rle": [
+    [
+     2048,
+     16
+    ]
+   ]
+  },
+  {
+   "name": "verify_s1_kv8192",
+   "capture_type": "verify",
+   "query_lens_rle": [
+    [
+     5,
+     1
+    ]
+   ],
+   "seq_lens_rle": [
+    [
+     8192,
+     1
+    ]
+   ]
+  },
+  {
+   "name": "verify_s4_kv8192",
+   "capture_type": "verify",
+   "query_lens_rle": [
+    [
+     5,
+     4
+    ]
+   ],
+   "seq_lens_rle": [
+    [
+     8192,
+     4
+    ]
+   ]
+  },
+  {
+   "name": "verify_s16_kv8192",
+   "capture_type": "verify",
+   "query_lens_rle": [
+    [
+     5,
+     16
+    ]
+   ],
+   "seq_lens_rle": [
+    [
+     8192,
+     16
+    ]
+   ]
+  },
+  {
+   "name": "verify_s4_jagged",
+   "capture_type": "verify",
+   "query_lens": [
+    5,
+    5,
+    5,
+    5
+   ],
+   "seq_lens": [
+    8192,
+    4096,
+    2048,
+    1024
+   ]
+  },
+  {
+   "name": "verify_s16_ragged",
+   "capture_type": "verify",
+   "query_lens": [
+    5,
+    3,
+    1,
+    2,
+    5,
+    3,
+    1,
+    2,
+    5,
+    3,
+    1,
+    2,
+    5,
+    3,
+    1,
+    2
+   ],
+   "seq_lens": [
+    4096,
+    4096,
+    4096,
+    4096,
+    4096,
+    4096,
+    4096,
+    4096,
+    4096,
+    4096,
+    4096,
+    4096,
+    4096,
+    4096,
+    4096,
+    4096
+   ]
+  }
+ ],
+ "block_sizes": [
+  128
+ ]
+}
