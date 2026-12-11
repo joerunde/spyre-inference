@@ -1104,6 +1104,9 @@ def derive_lattice(entries, max_batched_tokens, spec_k=0):
     # ladder because _resolve_buckets appends a limit its ladder tops out below.
     # 1 is the decode rung, reached by a config that declares no wider query at all.
     query = sorted({q for e in entries for q in e["query_lens"]} | {1, max_batched_tokens})
+    if spec_k:
+        # Production's verify ladder: a shorter verify request pads onto 1 + k.
+        query = sorted({q for q in query if q > 1 + spec_k} | {1, 1 + spec_k, max_batched_tokens})
     num_seqs = {len(e["query_lens"]) for e in entries}
     if spec_k:
         # A verify path with one kernel row per query token buckets rows, not sequences.
