@@ -83,7 +83,7 @@ import yaml
 from _pytest.mark.expression import IDENT_PREFIX, Expression
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from spyre_testing_plugin import sharding
+from spyre_testing_plugin import probe_guard, sharding
 from spyre_testing_plugin.models import (
     AllowEntry,
     BlockEntry,
@@ -580,6 +580,7 @@ def pytest_configure(config):
     # land after pytest's -m deselection. Registered here (not via the plugin's -p
     # entry) and before the upstream return so it applies to `not upstream` shard jobs.
     config.pluginmanager.register(sharding, "spyre-sharding")
+    config.pluginmanager.register(probe_guard, "spyre-probe-guard")
 
     config._upstream_tests_base = None
     if not _upstream_requested(config):
