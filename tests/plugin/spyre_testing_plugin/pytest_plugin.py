@@ -781,8 +781,6 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
             if allow_entry.mode == "xfail":
                 item.add_marker(pytest.mark.xfail(strict=False))
-            elif allow_entry.mode == "xfail_strict":
-                item.add_marker(pytest.mark.xfail(strict=True))
 
             # Store tolerances on item for fixture access
             if allow_entry.tolerances:

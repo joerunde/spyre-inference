@@ -39,6 +39,12 @@ repos:
   - id: actionlint
 - repo: local
   hooks:
+    - id: strict-xfail-in-probes
+      name: strict xfails only in the probe job
+      entry: python3 .github/scripts/check_strict_xfail_in_probes.py
+      language: system
+      pass_filenames: false
+      always_run: true
     - id: ty
       name: ty check
       entry: uvx ty@0.0.16 check spyre_inference
